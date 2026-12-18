@@ -2,6 +2,8 @@
 // decides what the sidebar shows for each one. Pure, so it can be tested
 // without bb.
 
+import type { Verdict } from "./decision-log";
+
 export interface FamilyThread {
   id: string;
   parentThreadId: string | null;
@@ -20,17 +22,28 @@ export interface ThreadNode<T extends FamilyThread> {
  * `waiting` is an idle thread with something still running under it, which is
  * what a lead looks like between its workers' reports.
  */
-export type MemberState = "asking" | "running" | "failed" | "waiting" | "quiet";
+export type MemberState =
+  | "asking"
+  | "running"
+  | "failed"
+  | "waiting"
+  | "blocked"
+  | "issues"
+  | "quiet";
 
 export interface FamilyFacts {
   /** The thread's last run failed and the user hasn't settled it. */
   hasFailed: (threadId: string) => boolean;
+  /** What a worker last reported, from its lead's decision log. */
+  verdictOf: (threadId: string) => Verdict | undefined;
 }
 
 export interface FamilyCounts {
   asking: number;
   running: number;
   failed: number;
+  blocked: number;
+  issues: number;
   finished: number;
 }
 
@@ -102,6 +115,9 @@ export function memberState<T extends FamilyThread>(
   if (isBusy(node.thread)) return "running";
   if (facts.hasFailed(node.thread.id)) return "failed";
   if (busyChildCount(node) > 0) return "waiting";
+  const verdict = facts.verdictOf(node.thread.id);
+  if (verdict === "BLOCKED") return "blocked";
+  if (verdict === "ISSUES") return "issues";
   return "quiet";
 }
 
@@ -119,7 +135,14 @@ export function countBelow<T extends FamilyThread>(
   node: ThreadNode<T>,
   facts: FamilyFacts,
 ): FamilyCounts {
-  const counts: FamilyCounts = { asking: 0, running: 0, failed: 0, finished: 0 };
+  const counts: FamilyCounts = {
+    asking: 0,
+    running: 0,
+    failed: 0,
+    blocked: 0,
+    issues: 0,
+    finished: 0,
+  };
   const visit = (child: ThreadNode<T>) => {
     const state = memberState(child, facts);
     // What a waiting thread waits on is counted itself.

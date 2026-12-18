@@ -26,7 +26,7 @@ function thread(id: string, parentThreadId: string | null, extra: Partial<Family
 }
 
 const active = { status: "active", runtimeStatus: "active" };
-const noFailures = { hasFailed: () => false };
+const noFailures = { hasFailed: () => false, verdictOf: () => undefined };
 const byId = (a: FamilyThread, b: FamilyThread) => a.id.localeCompare(b.id);
 
 function forest(threads: FamilyThread[], detachForks = true) {
@@ -77,9 +77,26 @@ test("a child whose parent is missing becomes a root", () => {
 
 test("a failed reviewer keeps its worker out of the finished line", () => {
   const [lead] = forest([thread("lead", null), thread("w1", "lead"), thread("review", "w1")]);
-  const facts = { hasFailed: (id: string) => id === "review" };
+  const facts = { ...noFailures, hasFailed: (id: string) => id === "review" };
   assert.equal(isFinished(lead.children[0], facts), false);
-  assert.deepEqual(countBelow(lead, facts), { asking: 0, running: 0, failed: 1, finished: 1 });
+  assert.deepEqual(countBelow(lead, facts), {
+    asking: 0,
+    running: 0,
+    failed: 1,
+    blocked: 0,
+    issues: 0,
+    finished: 1,
+  });
+});
+
+test("a verdict shows once the worker stops, and only PASS counts as finished", () => {
+  const facts = { ...noFailures, verdictOf: (id: string) => (id === "w1" ? "ISSUES" as const : "PASS" as const) };
+  const [lead] = forest([thread("lead", null), thread("w1", "lead"), thread("w2", "lead")]);
+  assert.equal(memberState(lead.children[0], facts), "issues");
+  assert.equal(isFinished(lead.children[1], facts), true);
+
+  const [busy] = forest([thread("lead", null), thread("w1", "lead", active)]);
+  assert.equal(memberState(busy.children[0], facts), "running");
 });
 
 test("finished workers gather in one line and reviewers fold into their worker", () => {

@@ -8,6 +8,7 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { PROJECT_EMOJIS } from "./lib/project-emojis";
+import { parseDecisionLog, type DecisionLog } from "./lib/decision-log";
 import {
   addProject,
   adoptProjects,
@@ -22,6 +23,11 @@ import {
   switchWorkspace,
   type WorkspacesState,
 } from "./lib/workspaces";
+
+/** Threads whose checkouts one decision_logs call reads. */
+export const MAX_LOG_THREADS = 50;
+const MAX_LOGS_PER_CHECKOUT = 20;
+const LOG_FILE = /(?:^|\/)([^/]+)\/decisions\.tsv$/;
 
 const idSchema = z.string().min(1).max(200);
 const workspaceNameSchema = z.string().trim().min(1).max(60);
@@ -43,7 +49,20 @@ const workingEntrySchema = z.object({
 });
 export type WorkingEntry = z.infer<typeof workingEntrySchema>;
 
+const decisionLogSchema = z.object({
+  initiative: z.string(),
+  launchedThreadIds: z.array(z.string()),
+  verdicts: z.record(z.string(), z.enum(["PASS", "ISSUES", "BLOCKED"])),
+  questions: z.array(z.object({ ticket: z.string().nullable(), text: z.string() })),
+  updatedAt: z.number(),
+});
+
 export const rpcContract = defineRpcContract({
+  /** Every decision log in these threads' checkouts. */
+  decision_logs: {
+    input: z.object({ threadIds: z.array(idSchema).max(MAX_LOG_THREADS) }),
+    output: z.object({ logs: z.array(decisionLogSchema) }),
+  },
   working_list: {
     input: z.null(),
     output: z.object({ entries: z.array(workingEntrySchema) }),
@@ -281,7 +300,46 @@ export default async function plugin(bb: BbPluginApi) {
   }
   reconcile().catch((error) => bb.log.warn(`reconcile failed: ${String(error)}`));
 
+  /** The logs under one checkout; none when it has no `.scratch` folder. */
+  async function readDecisionLogs(checkout: string, hostId: string | undefined) {
+    const scratch = `${checkout}/.scratch`;
+    const listing = await bb.sdk.files
+      .list({ path: scratch, hostId, query: "decisions.tsv", limit: 200 })
+      .catch(() => undefined);
+
+    const logs: DecisionLog[] = [];
+    for (const file of listing?.files ?? []) {
+      const initiative = LOG_FILE.exec(file.path)?.[1];
+      if (initiative === undefined || logs.length >= MAX_LOGS_PER_CHECKOUT) continue;
+      const path = file.path.startsWith("/") ? file.path : `${scratch}/${file.path}`;
+      try {
+        const { content } = await bb.sdk.files.read({ path, rootPath: checkout, hostId });
+        logs.push(parseDecisionLog(initiative, content));
+      } catch (error) {
+        bb.log.warn(`could not read ${path}: ${String(error)}`);
+      }
+    }
+    return logs;
+  }
+
   bb.rpc.register(rpcContract, {
+    decision_logs: async ({ threadIds }) => {
+      const checkouts = new Map<string, { path: string; hostId: string | undefined }>();
+      for (const threadId of threadIds) {
+        const thread = await bb.sdk.threads.get({ threadId }).catch(() => undefined);
+        if (!thread?.environmentId) continue;
+        const environment = await bb.sdk.environments
+          .get({ environmentId: thread.environmentId })
+          .catch(() => undefined);
+        if (!environment?.path) continue;
+        const hostId = environment.hostId ?? undefined;
+        checkouts.set(`${hostId}:${environment.path}`, { path: environment.path, hostId });
+      }
+      const logs = await Promise.all(
+        [...checkouts.values()].map(({ path, hostId }) => readDecisionLogs(path, hostId)),
+      );
+      return { logs: logs.flat() };
+    },
     working_list: async () => {
       const map = (await bb.storage.kv.get<WorkingMap>(KV_KEY)) ?? {};
       return { entries: Object.values(map) };

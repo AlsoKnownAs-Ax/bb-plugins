@@ -28,6 +28,7 @@ import type {
 } from "@get-bb/plugin-sdk/app";
 import type { rpcContract, WorkingEntry, WorkspacesView } from "./server";
 import { cn } from "@/lib/utils";
+import { logsByLead, type DecisionLog } from "@/lib/decision-log";
 import { PROJECT_EMOJIS } from "@/lib/project-emojis";
 import {
   buildForest,
@@ -51,6 +52,9 @@ const COLLAPSED_KEY = "bb-plugin-project-threads:collapsed";
 const FOLDS_KEY = "bb-plugin-project-threads:folds";
 const WORKING_SECTION_ID = "__working__";
 const DEFAULT_MAX_THREADS = 5;
+/** The server's cap on threads per decision_logs call. */
+const MAX_LOG_THREADS = 50;
+const LOG_POLL_MS = 15_000;
 
 /** Newest activity first, pinned threads above the rest. */
 function compareThreads(a: PluginSidebarThread, b: PluginSidebarThread) {
@@ -98,6 +102,37 @@ function useWorkingEntries() {
     [rpc, refetch],
   );
   return { entries, settle };
+}
+
+/**
+ * Decision logs in these leads' checkouts. A lead writes its log mid-turn,
+ * which raises no event, so this polls while the page is visible.
+ */
+function useDecisionLogs(leadIds: readonly string[]): readonly DecisionLog[] {
+  const rpc = useRpc<typeof rpcContract>();
+  const [logs, setLogs] = useState<readonly DecisionLog[]>([]);
+  const leadsKey = leadIds.slice(0, MAX_LOG_THREADS).join(",");
+  const refetch = useCallback(() => {
+    if (leadsKey === "" || document.hidden) return;
+    rpc.call("decision_logs", { threadIds: leadsKey.split(",") }).then(
+      (result) =>
+        setLogs((previous) =>
+          JSON.stringify(previous) === JSON.stringify(result.logs) ? previous : result.logs,
+        ),
+      () => undefined,
+    );
+  }, [rpc, leadsKey]);
+  useEffect(() => {
+    refetch();
+    const timer = window.setInterval(refetch, LOG_POLL_MS);
+    document.addEventListener("visibilitychange", refetch);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refetch);
+    };
+  }, [refetch]);
+  useRealtime("working-changed", refetch);
+  return logs;
 }
 
 /** Project id → emoji, stored on the server and refreshed over realtime. */
@@ -429,10 +464,6 @@ function ProjectThreadList({
     // projectIdsKey stands in for `projects`, whose identity changes on every update.
   }, [status, projectIdsKey, rpc, apply]);
 
-  const facts = useMemo<FamilyFacts>(
-    () => ({ hasFailed: (threadId) => entries.get(threadId)?.failed === true }),
-    [entries],
-  );
   const context: RowContext = {
     providers: useMemo(
       () => new Map(providers.map((provider) => [provider.id, provider])),
@@ -498,6 +529,22 @@ function ProjectThreadList({
     return { working, byProject, projectNames };
   }, [threads, projects, entries, emojis, workspace, personalThreadWorkspaceIds]);
 
+  const leadIds = working
+    .filter(({ root }) => root.children.length > 0)
+    .map(({ root }) => root.thread.id);
+  const logs = useDecisionLogs(leadIds);
+  const logOfLead = useMemo(() => {
+    const parents = new Map(threads.map((thread) => [thread.id, thread.parentThreadId]));
+    return logsByLead(logs, (threadId) => parents.get(threadId));
+  }, [logs, threads]);
+  const facts = useMemo<FamilyFacts>(() => {
+    const verdicts = new Map(logs.flatMap((log) => Object.entries(log.verdicts)));
+    return {
+      hasFailed: (threadId) => entries.get(threadId)?.failed === true,
+      verdictOf: (threadId) => verdicts.get(threadId),
+    };
+  }, [entries, logs]);
+
   if (status === "loading") {
     return (
       <p className="px-3 py-2 text-xs text-muted-foreground">Loading threads…</p>
@@ -558,6 +605,7 @@ function ProjectThreadList({
                     }}
                     working={{
                       facts,
+                      log: logOfLead.get(root.thread.id),
                       projectName: projectNames.get(root.thread.projectId),
                       onSettle: () => settle(familyThreads(root).map(({ id }) => id)),
                     }}

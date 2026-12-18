@@ -11,6 +11,12 @@ Replaces bb's sidebar thread list:
     stay out of it and are counted on the lead's second line.
   - A worker's own children, such as its code reviewer, fold into its row.
   - A fork is its own family, since you drive it yourself.
+  - When the lead keeps a decision log (`.scratch/<initiative>/decisions.tsv`
+    in its checkout, written by the show-me-your-work skill), workers show
+    their last verdict (`PASS`, `ISSUES`, `BLOCKED`) and the lead shows the
+    initiative and its open questions, with their text on hover. The log is
+    read every 15 seconds and never written. Workers are matched by the thread
+    ID in the log's `launch` rows.
 - **One collapsible section per project** for everything else, with
   each family folded to its parent; click the dot to unfold. Collapsed
   state is remembered per client. Hover a project header for a "+" new-thread

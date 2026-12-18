@@ -20,6 +20,7 @@ import type {
   PluginThreadActionTarget,
 } from "@get-bb/plugin-sdk/app";
 import { cn } from "@/lib/utils";
+import type { DecisionLog } from "@/lib/decision-log";
 import {
   busyChildCount,
   countBelow,
@@ -50,6 +51,8 @@ export interface RowContext {
 /** Present while the family is in Working. */
 export interface WorkingFamily {
   facts: FamilyFacts;
+  /** The decision log the parent keeps as a lead. */
+  log: DecisionLog | undefined;
   projectName: string | undefined;
   onSettle: () => void;
 }
@@ -145,12 +148,13 @@ function Connectors({
   );
 }
 
-type DotTone = "asking" | "running" | "failed" | "done" | "idle";
+type DotTone = "asking" | "running" | "failed" | "issues" | "done" | "idle";
 
 const DOT_CLASS: Record<DotTone, string> = {
   asking: "size-2 bg-attention",
   running: "size-2 bg-blue-500 motion-safe:animate-pulse",
   failed: "size-2 bg-destructive",
+  issues: "size-2 bg-amber-500",
   done: "size-2 bg-success",
   idle: "size-1 bg-sidebar-foreground/30",
 };
@@ -171,7 +175,8 @@ function StatusMark({
   const rowStatus = useSidebarThreadRowStatus(thread.id);
 
   if (state === "asking") return <Dot tone="asking" />;
-  if (state === "failed") return <Dot tone="failed" />;
+  if (state === "failed" || state === "blocked") return <Dot tone="failed" />;
+  if (state === "issues") return <Dot tone="issues" />;
   if (rowStatus !== null) {
     return <ThreadStatusGlyph indicator="none" rowStatus={rowStatus} size="compact" />;
   }
@@ -185,16 +190,27 @@ function StatusMark({
   return <ThreadStatusGlyph indicator={thread.indicator} size="compact" />;
 }
 
-function countParts(
-  counts: FamilyCounts,
-  includeQuiet: boolean,
-): { key: string; text: string; className?: string }[] {
-  const parts: { key: string; text: string; className?: string }[] = [];
+interface SubtitlePart {
+  key: string;
+  text: string;
+  className?: string;
+}
+
+const ISSUES_TEXT = "text-amber-600 dark:text-amber-400";
+
+function countParts(counts: FamilyCounts, includeQuiet: boolean): SubtitlePart[] {
+  const parts: SubtitlePart[] = [];
   if (counts.asking > 0) {
     parts.push({ key: "asking", text: `${counts.asking} asking`, className: "text-attention" });
   }
   if (counts.failed > 0) {
     parts.push({ key: "failed", text: `${counts.failed} failed`, className: "text-destructive" });
+  }
+  if (counts.blocked > 0) {
+    parts.push({ key: "blocked", text: `${counts.blocked} blocked`, className: "text-destructive" });
+  }
+  if (counts.issues > 0) {
+    parts.push({ key: "issues", text: `${counts.issues} with issues`, className: ISSUES_TEXT });
   }
   if (includeQuiet && counts.running > 0) {
     parts.push({ key: "running", text: `${counts.running} working` });
@@ -205,6 +221,27 @@ function countParts(
   return parts;
 }
 
+/** A top-level Working row's second line: what needs the user first, since it truncates. */
+function workingSubtitle(
+  { log, projectName }: WorkingFamily,
+  counts: FamilyCounts,
+  isOpen: boolean,
+): SubtitlePart[] {
+  const parts: SubtitlePart[] = [];
+  const questionCount = log?.questions.length ?? 0;
+  if (questionCount > 0) {
+    parts.push({
+      key: "questions",
+      text: questionCount === 1 ? "1 question" : `${questionCount} questions`,
+      className: "text-attention",
+    });
+  }
+  parts.push(...countParts(counts, !isOpen));
+  if (log !== undefined) parts.push({ key: "initiative", text: log.initiative });
+  if (projectName !== undefined) parts.push({ key: "project", text: projectName });
+  return parts;
+}
+
 /** A folded parent's children by state, as dots with numbers. */
 function FoldedCounts({ counts }: { counts: FamilyCounts }) {
   const label = countParts(counts, true)
@@ -212,7 +249,8 @@ function FoldedCounts({ counts }: { counts: FamilyCounts }) {
     .join(", ");
   const items: { tone: DotTone; count: number }[] = [
     { tone: "asking", count: counts.asking },
-    { tone: "failed", count: counts.failed },
+    { tone: "failed", count: counts.failed + counts.blocked },
+    { tone: "issues", count: counts.issues },
     { tone: "running", count: counts.running },
     { tone: "idle", count: counts.finished },
   ];
@@ -323,6 +361,7 @@ function statusText(
   node: ThreadNode<PluginSidebarThread>,
   state: MemberState,
   canSettle: boolean,
+  facts: FamilyFacts,
 ): RowStatusText | null {
   if (state === "failed") return { text: "Failed", className: "text-destructive" };
   if (state === "waiting") {
@@ -331,13 +370,19 @@ function statusText(
       className: "text-sidebar-foreground/60",
     };
   }
+  if (state === "blocked") return { text: "BLOCKED", className: "text-destructive" };
+  if (state === "issues") return { text: "ISSUES", className: ISSUES_TEXT };
   if (canSettle) return { text: "Ready", className: "text-success" };
+  if (state === "quiet" && facts.verdictOf(node.thread.id) === "PASS") {
+    return { text: "PASS", className: "text-success" };
+  }
   return null;
 }
 
 type ThreadFamilyRow = Extract<FamilyRow<PluginSidebarThread>, { kind: "thread" }>;
 
-const NO_FAILURES: FamilyFacts = { hasFailed: () => false };
+/** Outside Working, rows show only what bb itself reports. */
+const NO_FACTS: FamilyFacts = { hasFailed: () => false, verdictOf: () => undefined };
 
 function ThreadRow({
   row,
@@ -355,24 +400,17 @@ function ThreadRow({
   const shortcut = useSidebarThreadShortcut(thread.id);
   const target = toActionTarget(thread);
 
-  const facts = working?.facts ?? NO_FAILURES;
+  const facts = working?.facts ?? NO_FACTS;
   const state = memberState(node, facts);
   const counts = countBelow(node, facts);
   const isRoot = depth === 0;
   const canSettle =
     working !== undefined && isRoot && state !== "asking" && !hasBusyMember(node);
-  const status = statusText(node, state, canSettle);
+  const status = statusText(node, state, canSettle, facts);
   const isQuietWorker = working !== undefined && !isRoot && state === "quiet";
 
   const subtitleParts =
-    working !== undefined && isRoot
-      ? [
-          ...(working.projectName === undefined
-            ? []
-            : [{ key: "project", text: working.projectName, className: undefined }]),
-          ...countParts(counts, !isOpen),
-        ]
-      : [];
+    working !== undefined && isRoot ? workingSubtitle(working, counts, isOpen) : [];
   const hasSubtitle = subtitleParts.length > 0;
   const heightPx = rowHeightPx(context.isCompactViewport, hasSubtitle);
 
@@ -384,6 +422,9 @@ function ThreadRow({
     thread.environment?.branchName ? `Branch: ${thread.environment.branchName}` : null,
     `Provider: ${providerName}`,
     `Last activity: ${age}`,
+    ...(isRoot ? (working?.log?.questions ?? []) : []).map(
+      ({ ticket, text }) => `Question${ticket === null ? "" : ` (${ticket})`}: ${text}`,
+    ),
   ]
     .filter((line) => line !== null)
     .join("\n");
