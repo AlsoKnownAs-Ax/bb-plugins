@@ -2,7 +2,7 @@
 //
 // Tracks which threads belong in the sidebar's "Working" section. A thread
 // enters when it starts running, turns "ready" when it goes idle or fails,
-// and leaves only when the user dismisses it (or archives/deletes it).
+// and leaves only when the user settles it (or archives/deletes it).
 // Tracking lives on the server so a thread that finishes while no sidebar is
 // open still shows up as Ready next time.
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -48,9 +48,10 @@ export const rpcContract = defineRpcContract({
     input: z.null(),
     output: z.object({ entries: z.array(workingEntrySchema) }),
   },
-  working_dismiss: {
-    input: z.object({ threadId: z.string().min(1).max(200) }),
-    output: z.object({ removed: z.boolean() }),
+  /** Drops finished threads from Working; ones running again stay. */
+  working_settle: {
+    input: z.object({ threadIds: z.array(idSchema).max(5000) }),
+    output: z.object({ settled: z.boolean() }),
   },
   emojis_list: {
     input: z.null(),
@@ -285,8 +286,17 @@ export default async function plugin(bb: BbPluginApi) {
       const map = (await bb.storage.kv.get<WorkingMap>(KV_KEY)) ?? {};
       return { entries: Object.values(map) };
     },
-    working_dismiss: async ({ threadId }) => ({
-      removed: await remove(threadId),
+    working_settle: async ({ threadIds }) => ({
+      settled: await mutate((map) => {
+        let changed = false;
+        for (const threadId of threadIds) {
+          if (map[threadId]?.phase === "ready") {
+            delete map[threadId];
+            changed = true;
+          }
+        }
+        return changed;
+      }),
     }),
     emojis_list: async () => ({
       emojis: (await bb.storage.kv.get<Record<string, string>>(EMOJIS_KV_KEY)) ?? {},

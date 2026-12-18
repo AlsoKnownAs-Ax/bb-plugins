@@ -2,10 +2,17 @@
 
 Replaces bb's sidebar thread list:
 
-- **Working** — threads that are running. When one finishes it stays here
-  labelled **Ready** (or **Failed**); click the ✓ button to move it back to
-  its project.
-- **One collapsible section per project** for everything else. Collapsed
+- **Working** — families (a thread and every thread under it) with something
+  running, or finished and not yet settled. Built for a lead with workers:
+  - An idle lead shows **Waiting on N** while N of its workers still run. It
+    turns **Ready** (or **Failed**) once nothing under it runs; ✓ then settles
+    the whole family back to its project.
+  - Finished workers gather in one "N finished" line. Failed or asking ones
+    stay out of it and are counted on the lead's second line.
+  - A worker's own children, such as its code reviewer, fold into its row.
+  - A fork is its own family, since you drive it yourself.
+- **One collapsible section per project** for everything else, with
+  each family folded to its parent; click the dot to unfold. Collapsed
   state is remembered per client. Hover a project header for a "+" new-thread
   button. Each project shows its 5 newest threads, then "Show N more"; change
   the limit under **Max threads per project** in the plugin's settings
@@ -24,3 +31,6 @@ Replaces bb's sidebar thread list:
 
 If another thread list is active, pick this one under
 Settings → Appearance → Sidebar.
+
+The row design is adapted from Thread Tree (MIT); see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

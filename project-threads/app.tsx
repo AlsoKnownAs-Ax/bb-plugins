@@ -1,26 +1,22 @@
 // bb-plugin-project-threads — sidebar thread list grouped by project.
 //
 // Layout, top to bottom:
-//   Working   threads that are running, or finished but not yet dismissed
-//             ("Ready"). The check button dismisses one back to its project.
+//   Working   families (a parent and the threads under it) with a thread that
+//             is running, or finished but not yet settled ("Ready"). The check
+//             button settles a family back to its project.
 //   <Project> one collapsible section per project, holding the rest.
 // With workspaces on, a heading names the active workspace and only its
 // projects (and their Working threads) show.
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import {
   definePluginApp,
   experimental_Icon as Icon,
-  experimental_ThreadActionsContextMenu as ThreadActionsContextMenu,
-  experimental_ThreadStatusGlyph as ThreadStatusGlyph,
+  experimental_useProviders as useProviders,
   experimental_useSidebarThreads as useSidebarThreads,
-  ThreadTitle,
   useBbNavigate,
   useRealtime,
   useRpc,
-  useSidebarThreadDraft,
-  useSidebarThreadRowStatus,
-  useSidebarThreadShortcut,
   useSettings,
 } from "@get-bb/plugin-sdk/app";
 import type {
@@ -28,12 +24,19 @@ import type {
   ExperimentalSidebarFooterDisclosureProps,
   PluginSidebarProject,
   PluginSidebarThread,
-  PluginThreadActionTarget,
   PluginThreadListProps,
 } from "@get-bb/plugin-sdk/app";
 import type { rpcContract, WorkingEntry, WorkspacesView } from "./server";
 import { cn } from "@/lib/utils";
 import { PROJECT_EMOJIS } from "@/lib/project-emojis";
+import {
+  buildForest,
+  familyThreads,
+  hasBusyMember,
+  type FamilyFacts,
+  type ThreadNode,
+} from "@/lib/families";
+import { ThreadFamily, type RowContext } from "@/components/thread-family";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { DEFAULT_WORKSPACE_ID, personalThreadWorkspaceId } from "@/lib/workspaces";
@@ -44,16 +47,10 @@ type Workspace = WorkspacesView["workspaces"][number];
 let workspacesPanel: ExperimentalSidebarFooterDisclosureController | undefined;
 
 const COLLAPSED_KEY = "bb-plugin-project-threads:collapsed";
+/** Thread folds the user flipped from their default, per client. */
+const FOLDS_KEY = "bb-plugin-project-threads:folds";
 const WORKING_SECTION_ID = "__working__";
-const BUSY_STATUSES = new Set(["starting", "active", "stopping"]);
-const BUSY_RUNTIME = new Set(["provisioning", "waiting-for-host"]);
 const DEFAULT_MAX_THREADS = 5;
-
-function isBusy(thread: PluginSidebarThread): boolean {
-  return (
-    BUSY_STATUSES.has(thread.status) || BUSY_RUNTIME.has(thread.runtimeStatus)
-  );
-}
 
 /** Newest activity first, pinned threads above the rest. */
 function compareThreads(a: PluginSidebarThread, b: PluginSidebarThread) {
@@ -62,6 +59,11 @@ function compareThreads(a: PluginSidebarThread, b: PluginSidebarThread) {
     Math.max(b.latestAttentionAt, b.updatedAt) -
     Math.max(a.latestAttentionAt, a.updatedAt)
   );
+}
+
+/** Launch order, so rows in Working hold still while threads start and stop. */
+function compareByCreation(a: PluginSidebarThread, b: PluginSidebarThread) {
+  return a.createdAt - b.createdAt;
 }
 
 // ---------------------------------------------------------------- state
@@ -81,19 +83,21 @@ function useWorkingEntries() {
   }, [rpc]);
   useEffect(refetch, [refetch]);
   useRealtime("working-changed", refetch);
-  const dismiss = useCallback(
-    (threadId: string) => {
-      // Optimistic: drop it locally, then confirm with the server.
+  const settle = useCallback(
+    (threadIds: string[]) => {
+      // Optimistic: drop them locally, then confirm with the server.
       setEntries((prev) => {
         const next = new Map(prev);
-        next.delete(threadId);
+        for (const threadId of threadIds) {
+          next.delete(threadId);
+        }
         return next;
       });
-      rpc.call("working_dismiss", { threadId }).then(refetch, refetch);
+      rpc.call("working_settle", { threadIds }).then(refetch, refetch);
     },
     [rpc, refetch],
   );
-  return { entries, dismiss };
+  return { entries, settle };
 }
 
 /** Project id → emoji, stored on the server and refreshed over realtime. */
@@ -190,11 +194,11 @@ function withEmoji(emoji: string | undefined, name: string): string {
   return emoji === undefined ? name : `${emoji} ${name}`;
 }
 
-/** Collapsed section ids, persisted per client. */
-function useCollapsed() {
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => {
+/** A set of ids toggled by the user, persisted per client. */
+function usePersistentSet(storageKey: string) {
+  const [ids, setIds] = useState<ReadonlySet<string>>(() => {
     try {
-      const raw = localStorage.getItem(COLLAPSED_KEY);
+      const raw = localStorage.getItem(storageKey);
       const parsed: unknown = raw === null ? [] : JSON.parse(raw);
       return new Set(
         Array.isArray(parsed)
@@ -206,19 +210,19 @@ function useCollapsed() {
     }
   });
   const toggle = useCallback((id: string) => {
-    setCollapsed((prev) => {
+    setIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       try {
-        localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...next]));
+        localStorage.setItem(storageKey, JSON.stringify([...next]));
       } catch {
         // Storage unavailable; keep the in-memory state.
       }
       return next;
     });
-  }, []);
-  return { collapsed, toggle };
+  }, [storageKey]);
+  return { ids, toggle };
 }
 
 // ---------------------------------------------------------------- glyphs
@@ -245,21 +249,6 @@ function Chevron({ open }: { open: boolean }) {
   );
 }
 
-function CheckGlyph() {
-  return (
-    <svg viewBox="0 0 16 16" aria-hidden="true" className="size-3.5">
-      <path
-        d="M3.5 8.5l3 3 6-7"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
 function PlusGlyph() {
   return (
     <svg viewBox="0 0 16 16" aria-hidden="true" className="size-3.5">
@@ -274,171 +263,14 @@ function PlusGlyph() {
   );
 }
 
-// ---------------------------------------------------------------- rows
-//
-// Styling follows T3 Code's sidebar: 36px rows, a muted relative time on the
-// right that gives way to a ghost action button on hover, and quiet
-// bordered chips for state.
-
-function toActionTarget(thread: PluginSidebarThread): PluginThreadActionTarget {
-  const env = thread.environment;
-  return {
-    ...thread,
-    environment:
-      env === null || env.id === null ? null : { id: env.id, path: env.path },
-  };
-}
-
-function relativeTime(ms: number): string {
-  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (s < 60) return "now";
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h`;
-  const d = Math.floor(h / 24);
-  if (d < 7) return `${d}d`;
-  const w = Math.floor(d / 7);
-  if (w < 5) return `${w}w`;
-  return `${Math.floor(d / 30)}mo`;
-}
-
-/** T3's ghost icon button: transparent, muted, brightens on hover. */
+/** Ghost icon button: transparent, muted, brightens on hover. */
 const ghostButton =
   "inline-flex shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md bg-transparent text-xs text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
-
-type WorkingState =
-  | { kind: "running" }
-  | { kind: "ready"; failed: boolean; onDismiss: () => void };
-
-const ThreadRow = memo(function ThreadRow({
-  thread,
-  depth,
-  isActive,
-  projectName,
-  working,
-  onNavigate,
-}: {
-  thread: PluginSidebarThread;
-  depth: number;
-  isActive: boolean;
-  projectName?: string;
-  working?: WorkingState;
-  onNavigate: () => void;
-}) {
-  const { hasUnsubmittedDraft } = useSidebarThreadDraft(thread.id);
-  const rowStatus = useSidebarThreadRowStatus(thread.id);
-  const shortcut = useSidebarThreadShortcut(thread.id);
-  const indicator =
-    hasUnsubmittedDraft && thread.indicator === "none"
-      ? "draft"
-      : thread.indicator;
-  const timestamp = Math.max(thread.latestAttentionAt, thread.updatedAt);
-
-  return (
-    <ThreadActionsContextMenu thread={toActionTarget(thread)}>
-      <div
-        className={cn(
-          "group/row relative flex w-full items-center overflow-hidden rounded-md text-sm select-none",
-          projectName === undefined ? "h-9" : "h-11",
-          isActive
-            ? "bg-accent text-foreground"
-            : "bg-transparent text-foreground/90 hover:bg-accent/50",
-        )}
-      >
-        <a
-          href={thread.href}
-          onClick={onNavigate}
-          data-sidebar-thread-shortcut-target=""
-          data-sidebar-thread-id={thread.id}
-          aria-label={thread.displayTitle}
-          aria-current={isActive ? "page" : undefined}
-          aria-keyshortcuts={shortcut?.ariaKeyshortcuts}
-          className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-md pr-1.5 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-          style={{ paddingLeft: 10 + depth * 14 }}
-        >
-          <span
-            className={cn(
-              "flex size-4 shrink-0 items-center justify-center transition-opacity",
-              !isActive &&
-                indicator === "none" &&
-                "opacity-40 group-hover/row:opacity-100",
-            )}
-          >
-            <ThreadStatusGlyph
-              indicator={indicator}
-              rowStatus={rowStatus}
-              size="compact"
-            />
-          </span>
-          <span className="flex min-w-0 flex-1 flex-col leading-tight">
-            <span
-              className={cn(
-                "truncate",
-                thread.isUnread ? "font-semibold text-foreground" : "font-normal",
-              )}
-            >
-              <ThreadTitle threadId={thread.id} />
-            </span>
-            {projectName === undefined ? null : (
-              <span className="mt-0.5 truncate text-xs text-muted-foreground">
-                {projectName}
-              </span>
-            )}
-          </span>
-        </a>
-
-        {/* Right slot: time / state, swapped for actions on hover. */}
-        <span className="relative mr-1.5 flex h-6 min-w-8 shrink-0 items-center justify-end gap-1">
-          {shortcut !== null ? (
-            <span className="inline-flex h-5 items-center rounded-full border border-border/80 bg-background/95 px-1.5 font-mono text-[10px] font-medium tracking-tight text-foreground shadow-sm">
-              {shortcut.label}
-            </span>
-          ) : working === undefined ? (
-            <span className="text-xs tabular-nums text-muted-foreground">
-              {relativeTime(timestamp)}
-            </span>
-          ) : working.kind === "running" ? (
-            <span className="inline-flex h-5 items-center gap-1.5 rounded-sm border border-border bg-muted/40 px-1.5 text-[10px] font-medium text-muted-foreground">
-              <span className="relative flex size-1.5">
-                <span className="absolute inline-flex size-full animate-ping rounded-full bg-sky-500/60" />
-                <span className="relative inline-flex size-1.5 rounded-full bg-sky-500" />
-              </span>
-              Working
-            </span>
-          ) : (
-            <>
-              <span
-                role="status"
-                className={cn(
-                  "inline-flex h-5 items-center gap-1 rounded-sm border px-1.5 text-[10px] font-medium",
-                  working.failed
-                    ? "border-destructive/40 bg-destructive/10 text-destructive"
-                    : "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
-                )}
-              >
-                {working.failed ? "Failed" : "Ready"}
-              </span>
-              <button
-                type="button"
-                onClick={working.onDismiss}
-                title="Settle — move back to project"
-                aria-label={`Settle ${thread.displayTitle}`}
-                className={cn(ghostButton, "h-6 px-1.5")}
-              >
-                <CheckGlyph />
-              </button>
-            </>
-          )}
-        </span>
-      </div>
-    </ThreadActionsContextMenu>
-  );
-});
 
 // ---------------------------------------------------------------- sections
 
 function SectionHeader({
+  icon,
   title,
   count,
   open,
@@ -447,6 +279,7 @@ function SectionHeader({
   action,
   menu,
 }: {
+  icon: ReactNode;
   title: string;
   count: number;
   open: boolean;
@@ -456,18 +289,19 @@ function SectionHeader({
   menu?: ReactNode;
 }) {
   return (
-    <div className="group/header relative mx-0.5 flex h-8 items-center gap-1">
+    <div className="group/header relative flex h-7 items-center gap-1">
       <button
         type="button"
         onClick={onToggle}
         aria-expanded={open}
         className={cn(
-          "flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-sm font-medium outline-none transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          "flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-1.5 text-xs font-medium outline-none transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
           accent ? "text-foreground" : "text-muted-foreground",
         )}
       >
-        <Chevron open={open} />
+        <span className="flex size-4 shrink-0 items-center justify-center">{icon}</span>
         <span className="truncate">{title}</span>
+        <Chevron open={open} />
         <span className="ml-auto pl-2 text-xs font-normal tabular-nums text-muted-foreground transition-opacity group-hover/header:opacity-0">
           {count}
         </span>
@@ -478,65 +312,44 @@ function SectionHeader({
   );
 }
 
+/** A project's emoji, or a folder that opens with the section. */
+function ProjectIcon({ emoji, open }: { emoji: string | undefined; open: boolean }) {
+  if (emoji !== undefined) return <span aria-hidden>{emoji}</span>;
+  return (
+    <Icon
+      name={open ? "FolderOpen" : "Folder"}
+      fallback="Folder"
+      aria-hidden
+      className="size-3.5"
+    />
+  );
+}
+
 /**
- * A project's threads, with child threads nested under their parent. Only the
- * first `limit` roots show; each "Show more" click reveals `limit` more
- * (0 = no limit).
+ * A project's families, folded to their parent. Only the first `limit` show;
+ * each "Show more" click reveals `limit` more (0 = no limit).
  */
-function ThreadTree({
-  threads,
+function ProjectFamilies({
+  roots,
   activeThreadId,
-  onNavigate,
+  flipped,
+  context,
   limit = 0,
 }: {
-  threads: readonly PluginSidebarThread[];
+  roots: readonly ThreadNode<PluginSidebarThread>[];
   activeThreadId: string | null;
-  onNavigate: () => void;
+  flipped: ReadonlySet<string>;
+  context: RowContext;
   limit?: number;
 }) {
   // Pages of `limit` roots revealed; stored as a page count so a changed
   // setting rescales what is shown.
   const [pages, setPages] = useState(1);
-  const { roots, childrenOf } = useMemo(() => {
-    const ids = new Set(threads.map((t) => t.id));
-    const childrenOf = new Map<string, PluginSidebarThread[]>();
-    const roots: PluginSidebarThread[] = [];
-    for (const thread of threads) {
-      const parent = thread.parentThreadId;
-      if (parent !== null && ids.has(parent)) {
-        const list = childrenOf.get(parent) ?? [];
-        list.push(thread);
-        childrenOf.set(parent, list);
-      } else {
-        roots.push(thread);
-      }
-    }
-    roots.sort(compareThreads);
-    for (const list of childrenOf.values()) list.sort(compareThreads);
-    return { roots, childrenOf };
-  }, [threads]);
-
-  const render = (thread: PluginSidebarThread, depth: number): ReactNode => (
-    <li key={thread.id}>
-      <ThreadRow
-        thread={thread}
-        depth={depth}
-        isActive={thread.id === activeThreadId}
-        onNavigate={onNavigate}
-      />
-      {childrenOf.has(thread.id) ? (
-        <ul>
-          {childrenOf.get(thread.id)!.map((c) => render(c, depth + 1))}
-        </ul>
-      ) : null}
-    </li>
-  );
-  const isActiveBranch = (thread: PluginSidebarThread) =>
-    thread.id === activeThreadId ||
-    (childrenOf.get(thread.id)?.some((c) => c.id === activeThreadId) ?? false);
+  const holdsActive = (root: ThreadNode<PluginSidebarThread>) =>
+    familyThreads(root).some(({ id }) => id === activeThreadId);
   // Keep the active thread reachable even when it falls past the visible count.
   const rootsWithin = (count: number) =>
-    roots.filter((t, i) => i < count || isActiveBranch(t));
+    roots.filter((root, index) => index < count || holdsActive(root));
 
   const limited = limit > 0 && roots.length > limit;
   const visibleCount = limited ? limit * pages : roots.length;
@@ -546,8 +359,16 @@ function ThreadTree({
     : 0;
   const buttonClass = cn(ghostButton, "h-7 w-full justify-start px-2.5");
   return (
-    <ul>
-      {shown.map((t) => render(t, 0))}
+    <ul className="flex flex-col gap-0.5">
+      {shown.map((root) => (
+        <li key={root.thread.id}>
+          <ThreadFamily
+            root={root}
+            view={{ foldScope: "project", opensRoots: false, flipped, activeThreadId }}
+            context={context}
+          />
+        </li>
+      ))}
       {nextBatch > 0 ? (
         <li>
           <button
@@ -561,11 +382,7 @@ function ThreadTree({
       ) : null}
       {limited && pages > 1 ? (
         <li>
-          <button
-            type="button"
-            onClick={() => setPages(1)}
-            className={buttonClass}
-          >
+          <button type="button" onClick={() => setPages(1)} className={buttonClass}>
             Show less
           </button>
         </li>
@@ -578,11 +395,14 @@ function ThreadTree({
 
 function ProjectThreadList({
   activeThreadId,
+  isCompactViewport,
   onNavigate,
 }: PluginThreadListProps) {
   const { status, threads, projects } = useSidebarThreads();
-  const { entries, dismiss } = useWorkingEntries();
-  const { collapsed, toggle } = useCollapsed();
+  const { entries, settle } = useWorkingEntries();
+  const { ids: collapsed, toggle } = usePersistentSet(COLLAPSED_KEY);
+  const { ids: flipped, toggle: onToggleFold } = usePersistentSet(FOLDS_KEY);
+  const { providers } = useProviders();
   const navigate = useBbNavigate();
   const maxSetting = useSettings().values?.maxThreadsPerProject;
   const { emojis } = useProjectEmojis();
@@ -609,41 +429,72 @@ function ProjectThreadList({
     // projectIdsKey stands in for `projects`, whose identity changes on every update.
   }, [status, projectIdsKey, rpc, apply]);
 
+  const facts = useMemo<FamilyFacts>(
+    () => ({ hasFailed: (threadId) => entries.get(threadId)?.failed === true }),
+    [entries],
+  );
+  const context: RowContext = {
+    providers: useMemo(
+      () => new Map(providers.map((provider) => [provider.id, provider])),
+      [providers],
+    ),
+    isCompactViewport,
+    onNavigate,
+    onToggleFold,
+  };
+
   const { working, byProject, projectNames } = useMemo(() => {
     const projectNames = new Map(
       projects.map((p) => [p.id, withEmoji(emojis[p.id], p.name)]),
     );
     const members = workspace && new Set(workspace.projectIds);
     const personalId = projects.find(({ isPersonal }) => isPersonal)?.id;
-    const working: { thread: PluginSidebarThread; busy: boolean }[] = [];
-    const byProject = new Map<string, PluginSidebarThread[]>();
-    for (const thread of threads) {
-      if (thread.isHidden || thread.isArchived) continue;
+
+    const listed = threads.filter((thread) => {
+      if (thread.isHidden || thread.isArchived) return false;
       // Each workspace has its own Personal threads.
-      if (
+      return !(
         workspace &&
         thread.projectId === personalId &&
         personalThreadWorkspaceId(personalThreadWorkspaceIds, thread.id) !== workspace.id
-      ) {
+      );
+    });
+
+    const families = buildForest(listed, {
+      detachForks: true,
+      compare: compareByCreation,
+    });
+    const working: { root: ThreadNode<PluginSidebarThread>; busy: boolean; changedAt: number }[] = [];
+    const settled: PluginSidebarThread[] = [];
+    for (const root of families) {
+      const family = familyThreads(root);
+      const busy = hasBusyMember(root);
+      const tracked = family.filter(({ id }) => entries.has(id));
+      if (!busy && tracked.length === 0) {
+        settled.push(...family);
         continue;
       }
-      const busy = isBusy(thread);
-      if (busy || entries.has(thread.id)) {
-        if (members && !members.has(thread.projectId)) continue;
-        working.push({ thread, busy });
-        continue;
-      }
-      const list = byProject.get(thread.projectId) ?? [];
-      list.push(thread);
-      byProject.set(thread.projectId, list);
+      if (members && !members.has(root.thread.projectId)) continue;
+      const changedAt = Math.max(
+        0,
+        ...tracked.map(({ id }) => entries.get(id)?.changedAt ?? 0),
+      );
+      working.push({ root, busy, changedAt });
     }
-    // Running first, then Ready by most recently finished.
+    // Running first, newest family on top, then Ready by most recently finished.
     working.sort((a, b) => {
       if (a.busy !== b.busy) return a.busy ? -1 : 1;
-      const at = entries.get(a.thread.id)?.changedAt ?? a.thread.updatedAt;
-      const bt = entries.get(b.thread.id)?.changedAt ?? b.thread.updatedAt;
-      return bt - at;
+      if (a.busy) return b.root.thread.createdAt - a.root.thread.createdAt;
+      return b.changedAt - a.changedAt;
     });
+
+    // A family sits in its parent's project, wherever its workers run.
+    const byProject = new Map<string, ThreadNode<PluginSidebarThread>[]>();
+    for (const root of buildForest(settled, { detachForks: false, compare: compareThreads })) {
+      const roots = byProject.get(root.thread.projectId) ?? [];
+      roots.push(root);
+      byProject.set(root.thread.projectId, roots);
+    }
     return { working, byProject, projectNames };
   }, [threads, projects, entries, emojis, workspace, personalThreadWorkspaceIds]);
 
@@ -685,6 +536,7 @@ function ProjectThreadList({
       {working.length === 0 ? null : (
         <section>
           <SectionHeader
+            icon={<Icon name="Clock" aria-hidden className="size-3.5" />}
             title="Working"
             count={working.length}
             open={workingOpen}
@@ -692,29 +544,27 @@ function ProjectThreadList({
             accent
           />
           {workingOpen ? (
-            <ul>
-              {working.map(({ thread, busy }) => {
-                const entry = entries.get(thread.id);
-                const state: WorkingState = busy
-                  ? { kind: "running" }
-                  : {
-                      kind: "ready",
-                      failed: entry?.failed ?? false,
-                      onDismiss: () => dismiss(thread.id),
-                    };
-                return (
-                  <li key={thread.id}>
-                    <ThreadRow
-                      thread={thread}
-                      depth={0}
-                      isActive={thread.id === activeThreadId}
-                      projectName={projectNames.get(thread.projectId)}
-                      working={state}
-                      onNavigate={onNavigate}
-                    />
-                  </li>
-                );
-              })}
+            <ul className="flex flex-col gap-0.5">
+              {working.map(({ root }) => (
+                <li key={root.thread.id}>
+                  <ThreadFamily
+                    root={root}
+                    view={{
+                      foldScope: "working",
+                      opensRoots: true,
+                      finishedFacts: facts,
+                      flipped,
+                      activeThreadId,
+                    }}
+                    working={{
+                      facts,
+                      projectName: projectNames.get(root.thread.projectId),
+                      onSettle: () => settle(familyThreads(root).map(({ id }) => id)),
+                    }}
+                    context={context}
+                  />
+                </li>
+              ))}
             </ul>
           ) : null}
         </section>
@@ -726,7 +576,8 @@ function ProjectThreadList({
         return (
           <section key={project.id}>
             <SectionHeader
-              title={projectNames.get(project.id) ?? project.name}
+              icon={<ProjectIcon emoji={emojis[project.id]} open={open} />}
+              title={project.name}
               count={list.length}
               open={open}
               onToggle={() => toggle(project.id)}
@@ -762,10 +613,11 @@ function ProjectThreadList({
               }
             />
             {open ? (
-              <ThreadTree
-                threads={list}
+              <ProjectFamilies
+                roots={list}
                 activeThreadId={activeThreadId}
-                onNavigate={onNavigate}
+                flipped={flipped}
+                context={context}
                 limit={maxThreads}
               />
             ) : null}
@@ -779,16 +631,18 @@ function ProjectThreadList({
         return (
           <section key={id}>
             <SectionHeader
+              icon={<ProjectIcon emoji={undefined} open={open} />}
               title="Other"
               count={list.length}
               open={open}
               onToggle={() => toggle(id)}
             />
             {open ? (
-              <ThreadTree
-                threads={list}
+              <ProjectFamilies
+                roots={list}
                 activeThreadId={activeThreadId}
-                onNavigate={onNavigate}
+                flipped={flipped}
+                context={context}
               />
             ) : null}
           </section>
@@ -808,7 +662,7 @@ function ProjectThreadList({
  */
 function projectsToShow(
   projects: readonly PluginSidebarProject[],
-  byProject: ReadonlyMap<string, readonly PluginSidebarThread[]>,
+  byProject: ReadonlyMap<string, readonly unknown[]>,
   workspace: Workspace | undefined,
 ): PluginSidebarProject[] {
   if (workspace === undefined) {
@@ -1071,7 +925,7 @@ function WorkspaceRow({
         className="flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
         <span className="flex size-3.5 shrink-0 items-center justify-center">
-          {isActive ? <CheckGlyph /> : null}
+          {isActive ? <Icon name="Check" aria-hidden className="size-3.5" /> : null}
         </span>
         <span className={cn("truncate", isActive && "font-medium")}>{workspace.name}</span>
       </button>
@@ -1201,7 +1055,7 @@ export default definePluginApp((app) => {
     id: "by-project",
     title: "By project",
     description:
-      "Threads grouped into collapsible project sections, with a Working section for running and ready threads.",
+      "Threads grouped into collapsible project sections, with a Working section that keeps each lead and its workers together.",
     component: ProjectThreadList,
   });
   workspacesPanel = app.experimental_sidebarFooter.register({
