@@ -480,7 +480,8 @@ function SectionHeader({
 
 /**
  * A project's threads, with child threads nested under their parent. Only the
- * first `limit` roots show until "Show more" is clicked (0 = no limit).
+ * first `limit` roots show; each "Show more" click reveals `limit` more
+ * (0 = no limit).
  */
 function ThreadTree({
   threads,
@@ -493,7 +494,9 @@ function ThreadTree({
   onNavigate: () => void;
   limit?: number;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  // Pages of `limit` roots revealed; stored as a page count so a changed
+  // setting rescales what is shown.
+  const [pages, setPages] = useState(1);
   const { roots, childrenOf } = useMemo(() => {
     const ids = new Set(threads.map((t) => t.id));
     const childrenOf = new Map<string, PluginSidebarThread[]>();
@@ -528,27 +531,42 @@ function ThreadTree({
       ) : null}
     </li>
   );
-  const capped = !expanded && limit > 0 && roots.length > limit;
-  // Keep the active thread reachable even when it falls past the limit.
-  const shown = capped
-    ? roots.filter(
-        (t, i) =>
-          i < limit ||
-          t.id === activeThreadId ||
-          childrenOf.get(t.id)?.some((c) => c.id === activeThreadId),
-      )
-    : roots;
+  const isActiveBranch = (thread: PluginSidebarThread) =>
+    thread.id === activeThreadId ||
+    (childrenOf.get(thread.id)?.some((c) => c.id === activeThreadId) ?? false);
+  // Keep the active thread reachable even when it falls past the visible count.
+  const rootsWithin = (count: number) =>
+    roots.filter((t, i) => i < count || isActiveBranch(t));
+
+  const limited = limit > 0 && roots.length > limit;
+  const visibleCount = limited ? limit * pages : roots.length;
+  const shown = rootsWithin(visibleCount);
+  const nextBatch = limited
+    ? rootsWithin(visibleCount + limit).length - shown.length
+    : 0;
+  const buttonClass = cn(ghostButton, "h-7 w-full justify-start px-2.5");
   return (
     <ul>
       {shown.map((t) => render(t, 0))}
-      {limit > 0 && roots.length > limit ? (
+      {nextBatch > 0 ? (
         <li>
           <button
             type="button"
-            onClick={() => setExpanded((v) => !v)}
-            className={cn(ghostButton, "h-7 w-full justify-start px-2.5")}
+            onClick={() => setPages((p) => p + 1)}
+            className={buttonClass}
           >
-            {expanded ? "Show less" : `Show ${roots.length - shown.length} more`}
+            {`Show ${nextBatch} more`}
+          </button>
+        </li>
+      ) : null}
+      {limited && pages > 1 ? (
+        <li>
+          <button
+            type="button"
+            onClick={() => setPages(1)}
+            className={buttonClass}
+          >
+            Show less
           </button>
         </li>
       ) : null}
