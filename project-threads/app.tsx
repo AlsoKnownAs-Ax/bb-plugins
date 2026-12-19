@@ -316,7 +316,7 @@ function SectionHeader({
 }: {
   icon: ReactNode;
   title: string;
-  count: number;
+  count?: number;
   open: boolean;
   onToggle: () => void;
   accent?: boolean;
@@ -337,9 +337,11 @@ function SectionHeader({
         <span className="flex size-4 shrink-0 items-center justify-center">{icon}</span>
         <span className="truncate">{title}</span>
         <Chevron open={open} />
-        <span className="ml-auto pl-2 text-xs font-normal tabular-nums text-muted-foreground transition-opacity group-hover/header:opacity-0">
-          {count}
-        </span>
+        {count === undefined ? null : (
+          <span className="ml-auto pl-2 text-xs font-normal tabular-nums text-muted-foreground transition-opacity group-hover/header:opacity-0">
+            {count}
+          </span>
+        )}
       </button>
       {action}
       {menu}
@@ -626,7 +628,6 @@ function ProjectThreadList({
             <SectionHeader
               icon={<ProjectIcon emoji={emojis[project.id]} open={open} />}
               title={project.name}
-              count={list.length}
               open={open}
               onToggle={() => toggle(project.id)}
               action={
@@ -681,7 +682,6 @@ function ProjectThreadList({
             <SectionHeader
               icon={<ProjectIcon emoji={undefined} open={open} />}
               title="Other"
-              count={list.length}
               open={open}
               onToggle={() => toggle(id)}
             />
